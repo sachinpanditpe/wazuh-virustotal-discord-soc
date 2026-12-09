@@ -1,0 +1,52 @@
+#!/var/ossec/framework/python/bin/python3
+import sys
+import json
+import re
+import requests
+
+alert_file = sys.argv[1]
+hook_url = next((a for a in sys.argv[2:] if a.startswith("http")), "")
+vt_key = next((a for a in sys.argv[2:] if a and a != "NONE" and not a.startswith("http")), "")
+
+with open(alert_file) as f:
+    alert = json.load(f)
+
+agent = alert.get("agent", {}).get("name", "Unknown")
+desc = alert.get("rule", {}).get("description", "Alert")
+level = alert.get("rule", {}).get("level", "0")
+
+# Extract SHA256 hash from Wazuh FIM (syscheck) or Windows Sysmon events
+sha256 = alert.get("syscheck", {}).get("sha256_after", "")
+if not sha256:
+    hashes = alert.get("data", {}).get("win", {}).get("eventdata", {}).get("hashes", "")
+    match = re.search(r"SHA256=([A-Fa-f0-9]{64})", hashes)
+    if match:
+        sha256 = match.group(1)
+
+vt_result = "No file hash"
+if sha256 and vt_key:
+    try:
+        resp = requests.get(
+            f"https://www.virustotal.com/api/v3/files/{sha256}",
+            headers={"x-apikey": vt_key},
+            timeout=10
+        )
+        if resp.status_code == 200:
+            stats = resp.json()["data"]["attributes"]["last_analysis_stats"]
+            vt_result = f"Malicious: {stats.get('malicious', 0)} | Suspicious: {stats.get('suspicious', 0)}"
+        else:
+            vt_result = f"VT Lookup Status: HTTP {resp.status_code}"
+    except Exception as exc:
+        vt_result = f"VT Lookup Error: {exc}"
+
+payload = {
+    "content": (
+        f"🚨 **SOC Alert (Level {level})**\n"
+        f"**Host:** {agent}\n"
+        f"**Rule:** {desc}\n"
+        f"**VirusTotal:** {vt_result}"
+    )
+}
+
+if hook_url:
+    requests.post(hook_url, json=payload, timeout=10)
